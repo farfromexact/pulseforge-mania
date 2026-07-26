@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>PulseForge.OsuValidator</AssemblyName>
+    <RootNamespace>PulseForge.OsuValidator</RootNamespace>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ppy.osu.Game" Version="2026.621.0" />
+    <PackageReference Include="ppy.osu.Game.Rulesets.Mania" Version="2026.621.0" />
+  </ItemGroup>
+</Project>
