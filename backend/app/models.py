@@ -34,9 +34,12 @@ class ChartStyle(str, Enum):
     READABLE = "readable"
     BALANCED = "balanced"
     STREAM = "stream"
+    CHORDSTREAM = "chordstream"
     JACK = "jack"
     CHORDJACK = "chordjack"
     LN_FLOW = "ln_flow"
+    TECH = "tech"
+    HYBRID = "hybrid"
     O2JAM = "o2jam"
 
 
@@ -53,8 +56,37 @@ class TimingPoint(JsonModel):
     offset_ms: int = Field(ge=-60_000)
     bpm: float = Field(gt=1, le=1000)
     meter: int = Field(default=4, ge=1, le=32)
+    meter_denominator: Literal[4, 8] = 4
     confidence: float = Field(default=1.0, ge=0, le=1)
     source: Literal["detected", "manual"] = "detected"
+
+
+class MeterCandidate(JsonModel):
+    numerator: int = Field(ge=1, le=32)
+    denominator: Literal[4, 8] = 4
+    grouping: list[int] = Field(default_factory=list, min_length=1)
+    phase: int = Field(default=0, ge=0)
+    confidence: float = Field(ge=0, le=1)
+    suggested_offset_ms: int = Field(ge=-60_000)
+    reason: str = Field(default="", max_length=160)
+
+    @model_validator(mode="after")
+    def validate_grouping(self) -> "MeterCandidate":
+        if any(group <= 0 for group in self.grouping):
+            raise ValueError("meter grouping values must be positive")
+        if sum(self.grouping) != self.numerator:
+            raise ValueError("meter grouping must sum to the numerator")
+        if self.phase >= self.numerator:
+            raise ValueError("meter phase must be smaller than the numerator")
+        return self
+
+
+class OffsetCandidate(JsonModel):
+    offset_ms: int = Field(ge=-60_000)
+    delta_ms: int
+    confidence: float = Field(ge=0, le=1)
+    estimated_error_ms: float = Field(ge=0, le=250)
+    source: Literal["onset_alignment", "beat_tracker"] = "onset_alignment"
 
 
 class BeatPoint(JsonModel):
@@ -110,7 +142,12 @@ class AnalysisResult(JsonModel):
     bpm_candidates: list[float] = Field(min_length=3, max_length=3)
     offset_ms: int
     meter: int = Field(default=4, ge=1, le=32)
+    meter_denominator: Literal[4, 8] = 4
     confidence: float = Field(ge=0, le=1)
+    meter_confidence: float = Field(default=0.0, ge=0, le=1)
+    offset_confidence: float = Field(default=0.0, ge=0, le=1)
+    meter_candidates: list[MeterCandidate] = Field(default_factory=list)
+    offset_candidates: list[OffsetCandidate] = Field(default_factory=list)
     needs_confirmation: bool = False
     beats: list[BeatPoint] = Field(default_factory=list)
     timing_points: list[TimingPoint] = Field(default_factory=list)
@@ -123,7 +160,7 @@ class AnalysisResult(JsonModel):
 
 class ProjectManifest(JsonModel):
     schema_version: str = "1.0"
-    generator_version: str = "0.1.0"
+    generator_version: str = "0.2.0"
     id: str
     title: str = Field(min_length=1, max_length=200)
     artist: str = Field(default="Unknown Artist", max_length=200)
@@ -144,6 +181,7 @@ class TimingUpdate(JsonModel):
     bpm: float = Field(gt=1, le=1000)
     offset_ms: int = Field(ge=-60_000)
     meter: int = Field(default=4, ge=1, le=32)
+    meter_denominator: Literal[4, 8] = 4
     timing_points: list[TimingPoint] = Field(default_factory=list)
     confirmed: bool = True
 
@@ -151,16 +189,18 @@ class TimingUpdate(JsonModel):
 class ChartProfile(JsonModel):
     name: str = Field(default="Balanced", min_length=1, max_length=80)
     keys: Literal[4, 7] = 4
-    difficulty: int = Field(default=5, ge=1, le=10)
+    difficulty: int = Field(default=7, ge=1, le=20)
     chaos: int = Field(default=35, ge=0, le=100)
     style: ChartStyle = ChartStyle.BALANCED
+    secondary_style: ChartStyle | None = None
     ln_ratio: float = Field(default=0.12, ge=0, le=0.8)
     seed: int = Field(default=1337, ge=0, le=2_147_483_647)
     max_nps: float | None = Field(default=None, gt=0, le=100)
-    max_jack: int = Field(default=3, ge=1, le=16)
-    chord_ratio: float = Field(default=0.12, ge=0, le=0.8)
-    max_chord_size: int = Field(default=2, ge=1, le=7)
-    min_subdivision: Literal[4, 8, 12, 16] = 8
+    max_jack: int = Field(default=6, ge=1, le=32)
+    chord_ratio: float = Field(default=0.18, ge=0, le=0.8)
+    max_chord_size: int = Field(default=3, ge=1, le=7)
+    min_subdivision: Literal[4, 8, 12, 16, 24, 32] = 8
+    auto_subdivision: bool = True
     hand_balance: float = Field(default=0.5, ge=0, le=1)
     percussion_emphasis: float = Field(default=0.65, ge=0, le=1)
 
@@ -170,6 +210,10 @@ class ChartProfile(JsonModel):
             raise ValueError("max_chord_size cannot exceed key count")
         if self.style == ChartStyle.O2JAM and self.keys != 7:
             raise ValueError("O2Jam style is only available for 7K")
+        if self.secondary_style == ChartStyle.O2JAM and self.keys != 7:
+            raise ValueError("O2Jam secondary style is only available for 7K")
+        if self.secondary_style == self.style:
+            raise ValueError("secondary_style must differ from style")
         return self
 
 
@@ -228,15 +272,21 @@ class QualityReport(JsonModel):
     ln_count: int = Field(ge=0)
     average_nps: float = Field(ge=0)
     peak_nps: float = Field(ge=0)
+    sustained_nps: float = Field(default=0, ge=0)
+    target_average_nps: float = Field(default=0, ge=0)
+    target_peak_nps: float = Field(default=0, ge=0)
     chord_ratio: float = Field(ge=0, le=1)
+    chord_note_ratio: float = Field(default=0, ge=0, le=1)
     max_chord_size: int = Field(ge=0)
     max_jack: int = Field(ge=0)
+    fast_overlap_ratio: float = Field(default=0, ge=0, le=1)
     lane_distribution: list[int] = Field(default_factory=list)
     hand_balance: float = Field(default=0.5, ge=0, le=1)
     lane_entropy: float = Field(ge=0)
     rhythm_entropy: float = Field(ge=0)
     difficulty_score: float = Field(ge=0)
     chaos_score: float = Field(ge=0)
+    skill_signature: str = "balanced"
     quantization_error_p95_ms: float = Field(ge=0)
     hard_errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -248,7 +298,7 @@ class QualityReport(JsonModel):
 
 class Chart(JsonModel):
     schema_version: str = "1.0"
-    generator_version: str = "0.1.0"
+    generator_version: str = "0.2.0"
     id: str
     project_id: str
     profile: ChartProfile

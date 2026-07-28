@@ -59,7 +59,7 @@ def quantize_beat(
 def subdivision_slots(subdivision: int) -> int:
     """Return grid slots per quarter-note beat for osu-style subdivisions."""
 
-    mapping = {4: 1, 8: 2, 12: 3, 16: 4}
+    mapping = {4: 1, 8: 2, 12: 3, 16: 4, 24: 6, 32: 8}
     try:
         return mapping[subdivision]
     except KeyError as exc:

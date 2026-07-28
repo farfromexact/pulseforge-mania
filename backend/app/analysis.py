@@ -13,6 +13,8 @@ from .models import (
     AnalysisResult,
     BeatPoint,
     CandidateNote,
+    MeterCandidate,
+    OffsetCandidate,
     Section,
     TimingPoint,
     TimingUpdate,
@@ -176,6 +178,279 @@ def _tempo_confidence(beat_times: np.ndarray, beat_strengths: np.ndarray, durati
     expected = max(1.0, duration / max(median, 1e-6))
     coverage = min(1.0, beat_times.size / expected)
     return max(0.05, min(0.99, 0.58 * regularity + 0.27 * strength + 0.15 * coverage))
+
+
+@dataclass(frozen=True, slots=True)
+class _MeterSpec:
+    numerator: int
+    denominator: int
+    grouping: tuple[int, ...]
+    accents: tuple[float, ...]
+    prior_bias: float
+    reason: str
+
+
+_METER_SPECS = (
+    _MeterSpec(4, 4, (2, 2), (1.0, 0.12, 0.5, 0.12), 0.24, "重音更像每 4 拍循环"),
+    _MeterSpec(3, 4, (3,), (1.0, 0.14, 0.14), 0.08, "重音更像每 3 拍循环"),
+    _MeterSpec(6, 8, (3, 3), (1.0, 0.12, 0.12, 0.58, 0.12, 0.12), 0.07, "重音更像两组三连拍"),
+    _MeterSpec(2, 4, (2,), (1.0, 0.15), 0.0, "重音更像每 2 拍循环"),
+    _MeterSpec(5, 4, (3, 2), (1.0, 0.12, 0.12, 0.55, 0.12), -0.08, "重音更像 3+2 的五拍循环"),
+    _MeterSpec(
+        7,
+        8,
+        (3, 2, 2),
+        (1.0, 0.12, 0.12, 0.55, 0.12, 0.38, 0.12),
+        -0.09,
+        "重音更像 3+2+2 的七拍循环",
+    ),
+)
+
+
+def _sample_beat_strengths(
+    onset_envelope: np.ndarray,
+    beat_frames: np.ndarray,
+) -> np.ndarray:
+    normalized = _normalized(onset_envelope)
+    strengths: list[float] = []
+    for raw_frame in np.asarray(beat_frames, dtype=int)[:256]:
+        frame = int(raw_frame)
+        start = max(0, frame - 2)
+        end = min(normalized.size, frame + 3)
+        strengths.append(float(np.max(normalized[start:end])) if end > start else 0.0)
+    return np.asarray(strengths, dtype=float)
+
+
+def _infer_meter_candidates(
+    beat_times: np.ndarray,
+    beat_frames: np.ndarray,
+    onset_envelope: np.ndarray,
+) -> list[MeterCandidate]:
+    strengths = _sample_beat_strengths(onset_envelope, beat_frames)
+    count = min(strengths.size, beat_times.size)
+    strengths = strengths[:count]
+    if count:
+        typical_interval = (
+            float(np.median(np.diff(beat_times[:count])))
+            if count >= 2
+            else 0.5
+        )
+    else:
+        typical_interval = 0.5
+
+    raw: list[tuple[float, _MeterSpec, int]] = []
+    indexes = np.arange(count, dtype=int)
+    centered_strengths = strengths - float(np.mean(strengths)) if count else strengths
+    strength_scale = float(np.std(strengths)) if count else 0.0
+
+    for spec in _METER_SPECS:
+        best_score = -math.inf
+        best_phase = 0
+        for phase in range(spec.numerator):
+            if count:
+                positions = (indexes - phase) % spec.numerator
+                template = np.asarray(spec.accents, dtype=float)[positions]
+                centered_template = template - float(np.mean(template))
+                denominator = math.sqrt(
+                    float(np.dot(centered_strengths, centered_strengths))
+                    * float(np.dot(centered_template, centered_template))
+                )
+                correlation = (
+                    float(np.dot(centered_strengths, centered_template)) / denominator
+                    if denominator > 1e-12
+                    else 0.0
+                )
+                downbeats = strengths[positions == 0]
+                other_beats = strengths[positions != 0]
+                contrast = (
+                    (
+                        float(np.mean(downbeats))
+                        - float(np.mean(other_beats))
+                    )
+                    / max(strength_scale, 0.08)
+                    if downbeats.size and other_beats.size
+                    else 0.0
+                )
+                contrast = max(-1.5, min(1.5, contrast))
+                if count > spec.numerator * 2:
+                    left = strengths[:-spec.numerator]
+                    right = strengths[spec.numerator:]
+                    repeat_denominator = math.sqrt(
+                        float(np.dot(left, left)) * float(np.dot(right, right))
+                    )
+                    repeat = (
+                        float(np.dot(left, right)) / repeat_denominator
+                        if repeat_denominator > 1e-12
+                        else 0.0
+                    )
+                else:
+                    repeat = 0.0
+                coverage = min(1.0, count / max(spec.numerator * 4, 1))
+            else:
+                correlation = 0.0
+                contrast = 0.0
+                repeat = 0.0
+                coverage = 0.0
+
+            score = (
+                0.9 * correlation
+                + 0.38 * contrast
+                + 0.12 * repeat * coverage
+                + spec.prior_bias
+            )
+            if score > best_score:
+                best_score = score
+                best_phase = phase
+
+        raw.append((best_score, spec, best_phase))
+
+    scores = np.asarray([item[0] for item in raw], dtype=float)
+    scaled = (scores - float(np.max(scores))) / 0.42
+    probabilities = np.exp(np.clip(scaled, -30, 0))
+    probabilities /= max(float(np.sum(probabilities)), 1e-12)
+
+    candidates: list[MeterCandidate] = []
+    first_time = float(beat_times[0]) if beat_times.size else 0.0
+    for probability, (_, spec, phase) in zip(probabilities, raw):
+        if phase < beat_times.size:
+            downbeat_time = float(beat_times[phase])
+        else:
+            downbeat_time = first_time + phase * typical_interval
+        candidates.append(
+            MeterCandidate(
+                numerator=spec.numerator,
+                denominator=spec.denominator,
+                grouping=list(spec.grouping),
+                phase=phase,
+                confidence=round(float(probability), 6),
+                suggested_offset_ms=max(-60_000, round(downbeat_time * 1000)),
+                reason=spec.reason,
+            )
+        )
+    return sorted(
+        candidates,
+        key=lambda candidate: (
+            -candidate.confidence,
+            candidate.numerator != 4,
+            candidate.numerator,
+        ),
+    )
+
+
+def _offset_error_ms(
+    beat_times_ms: np.ndarray,
+    onset_envelope: np.ndarray,
+    sample_rate: int,
+) -> float:
+    onset_frames = _find_onset_peaks(onset_envelope, minimum_distance=1)
+    frame_ms = 1000 * HOP_LENGTH / sample_rate
+    if onset_frames.size == 0 or beat_times_ms.size == 0:
+        return round(frame_ms, 2)
+    onset_times = onset_frames.astype(float) * frame_ms
+    distances: list[float] = []
+    for beat_time in beat_times_ms[:96]:
+        insertion = int(np.searchsorted(onset_times, beat_time))
+        neighbors = onset_times[max(0, insertion - 1) : min(onset_times.size, insertion + 1)]
+        if neighbors.size:
+            distance = float(np.min(np.abs(neighbors - beat_time)))
+            if distance <= 120:
+                distances.append(distance)
+    if not distances:
+        return round(min(250.0, frame_ms * 2), 2)
+    return round(min(250.0, max(frame_ms / 2, float(np.median(distances)))), 2)
+
+
+def _infer_offset_candidates(
+    beat_times: np.ndarray,
+    onset_envelope: np.ndarray,
+    sample_rate: int,
+    meter: MeterCandidate,
+    tempo_confidence: float,
+) -> list[OffsetCandidate]:
+    if beat_times.size == 0 or onset_envelope.size == 0:
+        return [
+            OffsetCandidate(
+                offset_ms=meter.suggested_offset_ms,
+                delta_ms=0,
+                confidence=round(max(0.05, tempo_confidence * 0.5), 6),
+                estimated_error_ms=round(1000 * HOP_LENGTH / sample_rate, 2),
+                source="beat_tracker",
+            )
+        ]
+
+    normalized = _normalized(onset_envelope)
+    tracked_ms = np.asarray(beat_times[:128], dtype=float) * 1000
+    indexes = np.arange(tracked_ms.size, dtype=int)
+    positions = (indexes - meter.phase) % meter.numerator
+    weights = np.ones(tracked_ms.size, dtype=float)
+    weights[positions == 0] = 1.85
+    group_starts = np.cumsum(np.asarray(meter.grouping[:-1], dtype=int))
+    for group_start in group_starts:
+        weights[positions == group_start] = np.maximum(
+            weights[positions == group_start],
+            1.35,
+        )
+
+    frame_scale = sample_rate / (HOP_LENGTH * 1000)
+    frame_axis = np.arange(normalized.size, dtype=float)
+    shifts = np.arange(-60, 61, 2, dtype=int)
+    scores: list[float] = []
+    for shift in shifts:
+        frame_positions = (tracked_ms + float(shift)) * frame_scale
+        valid = (frame_positions >= 0) & (frame_positions <= normalized.size - 1)
+        if not bool(np.any(valid)):
+            scores.append(0.0)
+            continue
+        sampled = np.interp(frame_positions[valid], frame_axis, normalized)
+        scores.append(float(np.average(sampled, weights=weights[valid])))
+
+    score_values = np.asarray(scores, dtype=float)
+    ranked_indexes = list(np.argsort(score_values)[::-1])
+    selected: list[int] = []
+    for index in ranked_indexes:
+        shift = int(shifts[index])
+        if all(abs(shift - int(shifts[other])) >= 12 for other in selected):
+            selected.append(int(index))
+        if len(selected) >= 3:
+            break
+    if not selected:
+        selected = [int(np.argmax(score_values))]
+
+    best_score = float(score_values[selected[0]])
+    median_score = float(np.median(score_values))
+    score_span = max(1e-6, best_score - float(np.min(score_values)))
+    discrimination = max(
+        0.0,
+        min(1.0, (best_score - median_score) / score_span),
+    )
+    base_confidence = max(
+        0.05,
+        min(0.98, 0.25 + 0.4 * tempo_confidence + 0.25 * discrimination),
+    )
+
+    candidates: list[OffsetCandidate] = []
+    for rank, index in enumerate(selected):
+        shift = int(shifts[index])
+        relative = (
+            max(0.0, min(1.0, float(score_values[index]) / best_score))
+            if best_score > 1e-9
+            else 0.0
+        )
+        shifted_beats = tracked_ms + shift
+        error_ms = _offset_error_ms(shifted_beats, onset_envelope, sample_rate)
+        precision = math.exp(-error_ms / 55)
+        confidence = base_confidence * (0.55 + 0.45 * relative) * (0.7 + 0.3 * precision)
+        if rank:
+            confidence *= max(0.55, 0.88 - rank * 0.1)
+        candidates.append(
+            OffsetCandidate(
+                offset_ms=max(-60_000, meter.suggested_offset_ms + shift),
+                delta_ms=shift,
+                confidence=round(max(0.03, min(0.98, confidence)), 6),
+                estimated_error_ms=error_ms,
+            )
+        )
+    return candidates
 
 
 def _estimate_tempo_and_beats(
@@ -468,6 +743,8 @@ def _beat_points(
     onset_envelope: np.ndarray,
     beat_frames: np.ndarray,
     meter: int,
+    *,
+    downbeat_phase: int = 0,
 ) -> list[BeatPoint]:
     normalized = _normalized(onset_envelope)
     points: list[BeatPoint] = []
@@ -479,7 +756,7 @@ def _beat_points(
                 index=index,
                 time_ms=max(0, round(float(time_seconds) * 1000)),
                 strength=max(0.0, min(1.0, strength)),
-                downbeat=index % meter == 0,
+                downbeat=(index - downbeat_phase) % meter == 0,
             )
         )
     return points
@@ -1063,24 +1340,90 @@ def analyze_audio(
         dtype=float,
     )
     confidence = _tempo_confidence(beat_times, strengths, duration_ms / 1000)
-    timing_points = _timing_segments(beat_times, detected_tempo, confidence)
+    meter_candidates = _infer_meter_candidates(
+        beat_times,
+        beat_frames,
+        onset_envelope,
+    )
+    detected_meter = meter_candidates[0]
+    offset_candidates = _infer_offset_candidates(
+        beat_times,
+        onset_envelope,
+        sample_rate,
+        detected_meter,
+        confidence,
+    )
+    applied_shift_ms = offset_candidates[0].delta_ms
+    adjusted_beat_times = beat_times + applied_shift_ms / 1000
+    meter_candidates = [
+        candidate.model_copy(
+            update={
+                "suggested_offset_ms": max(
+                    -60_000,
+                    candidate.suggested_offset_ms + applied_shift_ms,
+                )
+            }
+        )
+        for candidate in meter_candidates
+    ]
+    detected_meter = meter_candidates[0]
+
+    raw_timing_points = _timing_segments(
+        adjusted_beat_times,
+        detected_tempo,
+        confidence,
+    )
+    primary_timing = raw_timing_points[0].model_copy(
+        update={
+            "offset_ms": offset_candidates[0].offset_ms,
+            "meter": detected_meter.numerator,
+            "meter_denominator": detected_meter.denominator,
+        }
+    )
+    timing_points = [
+        primary_timing,
+        *[
+            point.model_copy(
+                update={
+                    "meter": detected_meter.numerator,
+                    "meter_denominator": detected_meter.denominator,
+                }
+            )
+            for point in raw_timing_points[1:]
+            if point.offset_ms > primary_timing.offset_ms
+        ],
+    ]
     bpm = timing_points[0].bpm
     offset_ms = timing_points[0].offset_ms
-    meter = 4
-    beats = _beat_points(beat_times, onset_envelope, beat_frames, meter)
+    meter = detected_meter.numerator
+    meter_denominator = detected_meter.denominator
+    beats = _beat_points(
+        adjusted_beat_times,
+        onset_envelope,
+        beat_frames,
+        meter,
+        downbeat_phase=detected_meter.phase,
+    )
     if len(timing_points) > 1:
         warnings.append("检测到可能的速度变化，请试听节拍器并确认 timing anchors。")
     if confidence < 0.62:
-        warnings.append("节拍置信度偏低，生成谱面前请人工确认 BPM 与 offset。")
+        warnings.append("BPM 置信度偏低，请试听节拍器确认。")
+    if detected_meter.confidence < 0.55:
+        warnings.append("拍号没有明显唯一答案，请试听两小节重音后选择。")
+    if offset_candidates[0].confidence < 0.65:
+        warnings.append("Offset 自动对齐可信度偏低，请用 A/B 试听确认。")
 
     _progress(progress, 52, "正在识别段落")
+    section_phase = min(detected_meter.phase, max(0, beat_frames.size - 1))
+    section_frames = beat_frames[section_phase:]
+    section_times = adjusted_beat_times[section_phase:]
     sections = _build_sections(
         librosa,
         y,
         harmonic,
         sample_rate,
-        beat_frames,
-        beat_times,
+        section_frames,
+        section_times,
         duration_ms,
         meter,
     )
@@ -1114,8 +1457,18 @@ def analyze_audio(
         ],
         offset_ms=offset_ms,
         meter=meter,
+        meter_denominator=meter_denominator,
         confidence=confidence,
-        needs_confirmation=confidence < 0.62 or len(timing_points) > 1,
+        meter_confidence=detected_meter.confidence,
+        offset_confidence=offset_candidates[0].confidence,
+        meter_candidates=meter_candidates,
+        offset_candidates=offset_candidates,
+        needs_confirmation=(
+            confidence < 0.62
+            or detected_meter.confidence < 0.55
+            or offset_candidates[0].confidence < 0.65
+            or len(timing_points) > 1
+        ),
         beats=beats,
         timing_points=timing_points,
         sections=sections,
@@ -1150,6 +1503,7 @@ def apply_timing_update(result: AnalysisResult, update: TimingUpdate) -> Analysi
         offset_ms=update.offset_ms,
         bpm=update.bpm,
         meter=update.meter,
+        meter_denominator=update.meter_denominator,
         confidence=1.0 if update.confirmed else result.confidence,
         source="manual",
     )
@@ -1186,7 +1540,10 @@ def apply_timing_update(result: AnalysisResult, update: TimingUpdate) -> Analysi
     warnings = [
         warning
         for warning in result.warnings
-        if "置信度偏低" not in warning and "速度变化" not in warning
+        if "置信度偏低" not in warning
+        and "速度变化" not in warning
+        and "拍号没有明显" not in warning
+        and "Offset 自动对齐" not in warning
     ]
     if not update.confirmed:
         warnings.append("Timing 尚未确认。")
@@ -1200,7 +1557,10 @@ def apply_timing_update(result: AnalysisResult, update: TimingUpdate) -> Analysi
             ],
             "offset_ms": update.offset_ms,
             "meter": update.meter,
+            "meter_denominator": update.meter_denominator,
             "confidence": 1.0 if update.confirmed else result.confidence,
+            "meter_confidence": 1.0 if update.confirmed else result.meter_confidence,
+            "offset_confidence": 1.0 if update.confirmed else result.offset_confidence,
             "needs_confirmation": not update.confirmed,
             "timing_points": timing_points,
             "beats": _beats_from_map(beat_map, result.duration_ms, update.meter),

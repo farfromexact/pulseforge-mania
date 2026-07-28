@@ -8,7 +8,7 @@ import {
   ScanLine,
   ZoomIn,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin, {
   type Region,
@@ -28,17 +28,31 @@ interface WaveformTimelineProps {
   compact?: boolean;
 }
 
-export function WaveformTimeline({
-  audioUrl,
-  durationMs,
-  waveformPeaks = [],
-  selection,
-  beats = [],
-  lockedRanges = [],
-  onSelectionChange,
-  onTimeChange,
-  compact = false,
-}: WaveformTimelineProps) {
+export interface WaveformTimelineHandle {
+  audition: (
+    startMs: number,
+    endMs: number,
+    options?: { loop?: boolean; metronome?: boolean },
+  ) => void;
+}
+
+export const WaveformTimeline = forwardRef<
+  WaveformTimelineHandle,
+  WaveformTimelineProps
+>(function WaveformTimeline(
+  {
+    audioUrl,
+    durationMs,
+    waveformPeaks = [],
+    selection,
+    beats = [],
+    lockedRanges = [],
+    onSelectionChange,
+    onTimeChange,
+    compact = false,
+  },
+  forwardedRef,
+) {
   const containerRef = useRef<HTMLDivElement>(null);
   const waveRef = useRef<WaveSurfer | null>(null);
   const regionsRef = useRef<RegionsPlugin | null>(null);
@@ -246,6 +260,47 @@ export function WaveformTimeline({
     waveRef.current?.setPlaybackRate(playbackRate, true);
   }, [playbackRate]);
 
+  const enableClickTrack = () => {
+    const AudioContextConstructor =
+      window.AudioContext ??
+      (
+        window as typeof window & {
+          webkitAudioContext?: typeof AudioContext;
+        }
+      ).webkitAudioContext;
+    if (AudioContextConstructor && !clickContextRef.current) {
+      clickContextRef.current = new AudioContextConstructor();
+    }
+    void clickContextRef.current?.resume();
+  };
+
+  useImperativeHandle(
+    forwardedRef,
+    () => ({
+      audition: (startMs, _endMs, options = {}) => {
+        const wave = waveRef.current;
+        if (!wave || !ready) return;
+        selectionRef.current = {
+          startMs: Math.max(0, startMs),
+          endMs: Math.max(startMs, _endMs),
+        };
+        if (options.metronome ?? true) {
+          enableClickTrack();
+          metronomeRef.current = true;
+          lastBeatIndexRef.current = -1;
+          setMetronome(true);
+        }
+        if (options.loop ?? true) {
+          loopRef.current = true;
+          setLoop(true);
+        }
+        wave.setTime(Math.max(0, startMs) / 1000);
+        void wave.play();
+      },
+    }),
+    [ready],
+  );
+
   useEffect(() => {
     const regions = regionsRef.current;
     if (!regions || !ready) return;
@@ -289,17 +344,7 @@ export function WaveformTimeline({
   const toggleMetronome = () => {
     const next = !metronome;
     if (next) {
-      const AudioContextConstructor =
-        window.AudioContext ??
-        (
-          window as typeof window & {
-            webkitAudioContext?: typeof AudioContext;
-          }
-        ).webkitAudioContext;
-      if (AudioContextConstructor && !clickContextRef.current) {
-        clickContextRef.current = new AudioContextConstructor();
-      }
-      void clickContextRef.current?.resume();
+      enableClickTrack();
     }
     setMetronome(next);
   };
@@ -417,4 +462,4 @@ export function WaveformTimeline({
       </footer>
     </section>
   );
-}
+});

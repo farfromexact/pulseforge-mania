@@ -6,8 +6,8 @@ from pathlib import Path
 
 APP_NAME = "PulseForge Mania"
 SCHEMA_VERSION = "1.0"
-GENERATOR_VERSION = "0.1.0"
-ANALYZER_VERSION = "1.1.0"
+GENERATOR_VERSION = "0.2.0"
+ANALYZER_VERSION = "1.2.0"
 ANALYSIS_CHECKPOINT_FORMAT_VERSION = 1
 # Checkpoints use float16 for decoded/HPSS audio and compressed NPZ containers.
 # The limits make corrupt files and accidental zip bombs fail closed while

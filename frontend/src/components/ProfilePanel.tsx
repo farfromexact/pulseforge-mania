@@ -22,11 +22,11 @@ interface ProfilePanelProps {
 }
 
 function difficultyLabel(value: number): string {
-  if (value <= 2) return "入门";
-  if (value <= 4) return "轻松";
-  if (value <= 6) return "进阶";
-  if (value <= 8) return "高难";
-  return "极限";
+  if (value <= 3) return "入门";
+  if (value <= 7) return "进阶";
+  if (value <= 11) return "高难";
+  if (value <= 15) return "Expert";
+  return "Extreme";
 }
 
 function chaosLabel(value: number): string {
@@ -52,10 +52,17 @@ export function ProfilePanel({
   const setKeys = (keys: 4 | 7) => {
     const nextStyle =
       keys === 4 && profile.style === "o2jam" ? "balanced" : profile.style;
+    const compatibleSecondary =
+      keys === 4 && profile.secondary_style === "o2jam"
+        ? null
+        : profile.secondary_style;
+    const nextSecondary =
+      compatibleSecondary === nextStyle ? null : compatibleSecondary;
     onProfileChange({
       ...profile,
       keys,
       style: nextStyle,
+      secondary_style: nextSecondary,
       max_chord_size: clamp(profile.max_chord_size, 1, keys),
       name: keys === 7 && nextStyle === "o2jam" ? "O2Jam" : profile.name,
     });
@@ -127,21 +134,21 @@ export function ProfilePanel({
             </span>
             <strong>
               {profile.difficulty}
-              <small>/ 10 · {difficultyLabel(profile.difficulty)}</small>
+              <small>/ 20 · {difficultyLabel(profile.difficulty)}</small>
             </strong>
           </div>
           <input
             className="accent-range"
             type="range"
             min={1}
-            max={10}
+            max={20}
             value={profile.difficulty}
             onChange={(event) => patch("difficulty", Number(event.target.value))}
           />
           <div className="range-scale">
-            <span>轻松</span>
-            <span>进阶</span>
-            <span>极限</span>
+            <span>入门</span>
+            <span>Expert</span>
+            <span>Extreme</span>
           </div>
         </label>
 
@@ -184,8 +191,15 @@ export function ProfilePanel({
                 className={profile.style === value ? "is-selected" : ""}
                 disabled={disabled}
                 onClick={() => {
-                  patch("style", value);
-                  if (value === "o2jam") patch("name", "O2Jam");
+                  onProfileChange({
+                    ...profile,
+                    style: value,
+                    secondary_style:
+                      profile.secondary_style === value
+                        ? null
+                        : profile.secondary_style,
+                    name: value === "o2jam" ? "O2Jam" : profile.name,
+                  });
                 }}
                 title={disabled ? "O2Jam 风格仅支持 7K" : copy.detail}
               >
@@ -196,6 +210,35 @@ export function ProfilePanel({
           })}
         </div>
       </fieldset>
+
+      <label className="field secondary-skill">
+        <span>辅助技能（可选）</span>
+        <select
+          value={profile.secondary_style ?? ""}
+          onChange={(event) =>
+            patch(
+              "secondary_style",
+              event.target.value
+                ? (event.target.value as ChartStyle)
+                : null,
+            )
+          }
+        >
+          <option value="">无 · 保持主技能纯度</option>
+          {styles.map(([value, copy]) => (
+            <option
+              key={value}
+              value={value}
+              disabled={
+                value === profile.style ||
+                (value === "o2jam" && profile.keys !== 7)
+              }
+            >
+              {copy.label}
+            </option>
+          ))}
+        </select>
+      </label>
 
       <label className="profile-range ln-range">
         <div>
@@ -288,7 +331,7 @@ export function ProfilePanel({
             <input
               type="number"
               min={1}
-              max={16}
+              max={32}
               value={profile.max_jack}
               onChange={(event) =>
                 patch("max_jack", Number(event.target.value))
@@ -311,22 +354,33 @@ export function ProfilePanel({
             />
           </label>
           <label className="field">
-            <span>最细节拍</span>
+            <span>基础细分</span>
             <select
               value={profile.min_subdivision}
               onChange={(event) =>
                 patch(
                   "min_subdivision",
-                  Number(event.target.value) as 4 | 8 | 12 | 16,
+                  Number(event.target.value) as 4 | 8 | 12 | 16 | 24 | 32,
                 )
               }
             >
-              {[4, 8, 12, 16].map((value) => (
+              {[4, 8, 12, 16, 24, 32].map((value) => (
                 <option key={value} value={value}>
                   1/{value}
                 </option>
               ))}
             </select>
+          </label>
+          <label className="field checkbox-field">
+            <span>高难自动加细</span>
+            <input
+              type="checkbox"
+              checked={profile.auto_subdivision}
+              onChange={(event) =>
+                patch("auto_subdivision", event.target.checked)
+              }
+            />
+            <small>D14+ 解锁 1/24，D18+ 解锁 1/32</small>
           </label>
           <label className="mini-range">
             <span>

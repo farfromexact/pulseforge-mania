@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AudioLines,
   Check,
   CheckCircle2,
   Gauge,
@@ -15,15 +16,76 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AnalysisResult,
+  BeatPoint,
   JobRecord,
+  MeterCandidate,
+  OffsetCandidate,
   ProjectManifest,
   SelectionRange,
   TimingPoint,
   TimingUpdate,
 } from "../types";
 import { SECTION_LABELS } from "../types";
-import { clamp, formatDuration, formatTime, normalizeBpm } from "../utils";
-import { WaveformTimeline } from "./WaveformTimeline";
+import { formatDuration, formatTime, normalizeBpm } from "../utils";
+import {
+  WaveformTimeline,
+  type WaveformTimelineHandle,
+} from "./WaveformTimeline";
+
+const METER_OPTIONS = [
+  { numerator: 2, denominator: 4 as const, label: "2/4" },
+  { numerator: 3, denominator: 4 as const, label: "3/4" },
+  { numerator: 4, denominator: 4 as const, label: "4/4" },
+  { numerator: 5, denominator: 4 as const, label: "5/4" },
+  { numerator: 6, denominator: 4 as const, label: "6/4" },
+  { numerator: 7, denominator: 4 as const, label: "7/4" },
+  { numerator: 8, denominator: 4 as const, label: "8/4" },
+  { numerator: 6, denominator: 8 as const, label: "6/8" },
+  { numerator: 7, denominator: 8 as const, label: "7/8" },
+  { numerator: 8, denominator: 8 as const, label: "8/8" },
+];
+
+function meterSignature(numerator: number, denominator: number): string {
+  return `${numerator}/${denominator}`;
+}
+
+function buildPreviewBeats(
+  points: TimingPoint[],
+  durationMs: number,
+): BeatPoint[] {
+  const sorted = [...points].sort((left, right) => left.offset_ms - right.offset_ms);
+  const beats: BeatPoint[] = [];
+  sorted.forEach((point, pointIndex) => {
+    const intervalMs = 60_000 / point.bpm;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    const segmentStart = pointIndex === 0 ? 0 : point.offset_ms;
+    const segmentEnd = Math.min(
+      durationMs,
+      sorted[pointIndex + 1]?.offset_ms ?? durationMs,
+    );
+    const firstBeat = Math.ceil((segmentStart - point.offset_ms) / intervalMs - 1e-7);
+    const lastBeat = Math.floor((segmentEnd - point.offset_ms) / intervalMs - 1e-7);
+    for (let beat = firstBeat; beat <= lastBeat && beats.length < 20_000; beat += 1) {
+      const timeMs = Math.round(point.offset_ms + beat * intervalMs);
+      if (timeMs < 0 || timeMs > durationMs) continue;
+      const position = ((beat % point.meter) + point.meter) % point.meter;
+      beats.push({
+        index: beats.length,
+        time_ms: timeMs,
+        strength: 0.5,
+        downbeat: position === 0,
+      });
+    }
+  });
+  const unique = new Map<number, BeatPoint>();
+  beats
+    .sort((left, right) => left.time_ms - right.time_ms)
+    .forEach((beat) => {
+      const existing = unique.get(beat.time_ms);
+      if (!existing || beat.downbeat) unique.set(beat.time_ms, beat);
+    });
+  return [...unique.values()].map((beat, index) => ({ ...beat, index }));
+}
 
 interface TimingPanelProps {
   manifest: ProjectManifest;
@@ -57,22 +119,36 @@ export function TimingPanel({
   const [bpm, setBpm] = useState(analysis?.bpm ?? 120);
   const [offsetMs, setOffsetMs] = useState(analysis?.offset_ms ?? 0);
   const [meter, setMeter] = useState(analysis?.meter ?? 4);
+  const [meterDenominator, setMeterDenominator] = useState<4 | 8>(
+    analysis?.meter_denominator ?? 4,
+  );
   const [tapBpm, setTapBpm] = useState<number | null>(null);
   const [tapCount, setTapCount] = useState(0);
+  const [currentMs, setCurrentMs] = useState(0);
+  const [downbeatTapCount, setDownbeatTapCount] = useState(0);
+  const [downbeatTapSnapped, setDownbeatTapSnapped] = useState(false);
   const [timingPoints, setTimingPoints] = useState<TimingPoint[]>(
     analysis?.timing_points ?? [],
   );
   const tapTimesRef = useRef<number[]>([]);
+  const downbeatTapBaseRef = useRef<number | null>(null);
+  const downbeatDeltasRef = useRef<number[]>([]);
+  const waveformRef = useRef<WaveformTimelineHandle>(null);
 
   useEffect(() => {
     if (!analysis) return;
     setBpm(analysis.bpm);
     setOffsetMs(analysis.offset_ms);
     setMeter(analysis.meter);
+    setMeterDenominator(analysis.meter_denominator ?? 4);
     setTimingPoints(analysis.timing_points);
     setTapBpm(null);
     setTapCount(0);
+    setDownbeatTapCount(0);
+    setDownbeatTapSnapped(false);
     tapTimesRef.current = [];
+    downbeatTapBaseRef.current = null;
+    downbeatDeltasRef.current = [];
   }, [analysis]);
 
   const candidateBpms = useMemo(() => {
@@ -81,6 +157,93 @@ export function TimingPanel({
       .filter((value) => Number.isFinite(value))
       .slice(0, 4);
   }, [analysis]);
+
+  const meterCandidates = useMemo<MeterCandidate[]>(() => {
+    if (!analysis) return [];
+    if ((analysis.meter_candidates ?? []).length > 0) {
+      return analysis.meter_candidates;
+    }
+    return [
+      {
+        numerator: analysis.meter,
+        denominator: analysis.meter_denominator ?? 4,
+        grouping:
+          analysis.meter === 6 && analysis.meter_denominator === 8
+            ? [3, 3]
+            : [analysis.meter],
+        phase: 0,
+        confidence: analysis.meter_confidence || Math.min(0.55, analysis.confidence),
+        suggested_offset_ms: analysis.offset_ms,
+        reason: "旧分析缓存：请试听重音确认",
+      },
+    ];
+  }, [analysis]);
+
+  const offsetCandidates = useMemo<OffsetCandidate[]>(() => {
+    if (!analysis) return [];
+    if ((analysis.offset_candidates ?? []).length > 0) {
+      return analysis.offset_candidates;
+    }
+    return [
+      {
+        offset_ms: analysis.offset_ms,
+        delta_ms: 0,
+        confidence:
+          analysis.offset_confidence || Math.min(0.6, analysis.confidence),
+        estimated_error_ms: 24,
+        source: "beat_tracker",
+      },
+    ];
+  }, [analysis]);
+
+  const activeOffsetCandidates = useMemo<OffsetCandidate[]>(() => {
+    const primaryMeter = meterCandidates[0];
+    const selectedMeter = meterCandidates.find(
+      (candidate) =>
+        candidate.numerator === meter &&
+        candidate.denominator === meterDenominator,
+    );
+    if (!primaryMeter || !selectedMeter) return offsetCandidates;
+    const phaseDelta =
+      selectedMeter.suggested_offset_ms - primaryMeter.suggested_offset_ms;
+    return offsetCandidates.map((candidate) => ({
+      ...candidate,
+      offset_ms: candidate.offset_ms + phaseDelta,
+    }));
+  }, [meter, meterCandidates, meterDenominator, offsetCandidates]);
+
+  const previewTimingPoints = useMemo<TimingPoint[]>(() => {
+    if (!analysis) return [];
+    const points =
+      timingPoints.length > 0
+        ? timingPoints.map((point, index) =>
+            index === 0
+              ? {
+                  ...point,
+                  bpm,
+                  offset_ms: offsetMs,
+                  meter,
+                  meter_denominator: meterDenominator,
+                }
+              : point,
+          )
+        : [
+            {
+              bpm,
+              offset_ms: offsetMs,
+              meter,
+              meter_denominator: meterDenominator,
+              confidence: 1,
+              source: "manual" as const,
+            },
+          ];
+    return points.sort((left, right) => left.offset_ms - right.offset_ms);
+  }, [analysis, bpm, meter, meterDenominator, offsetMs, timingPoints]);
+
+  const previewBeats = useMemo(
+    () => buildPreviewBeats(previewTimingPoints, analysis?.duration_ms ?? 0),
+    [analysis?.duration_ms, previewTimingPoints],
+  );
 
   const registerTap = () => {
     const now = performance.now();
@@ -106,6 +269,90 @@ export function TimingPanel({
       setTapBpm(next);
       setBpm(next);
     }
+  };
+
+  const resetDownbeatTap = () => {
+    downbeatTapBaseRef.current = null;
+    downbeatDeltasRef.current = [];
+    setDownbeatTapCount(0);
+    setDownbeatTapSnapped(false);
+  };
+
+  const registerDownbeatTap = () => {
+    if (!analysis || !Number.isFinite(bpm) || bpm <= 1) return;
+    const barDurationMs = (60_000 / bpm) * meter;
+    if (!Number.isFinite(barDurationMs) || barDurationMs <= 0) return;
+
+    const nearestBeat = analysis.beats.reduce<BeatPoint | null>((nearest, beat) => {
+      if (!nearest) return beat;
+      return Math.abs(beat.time_ms - currentMs) <
+        Math.abs(nearest.time_ms - currentMs)
+        ? beat
+        : nearest;
+    }, null);
+    const snapped =
+      nearestBeat != null && Math.abs(nearestBeat.time_ms - currentMs) <= 180;
+    const observedMs = snapped ? nearestBeat.time_ms : currentMs;
+    const baseOffset = downbeatTapBaseRef.current ?? offsetMs;
+    if (downbeatTapBaseRef.current == null) {
+      downbeatTapBaseRef.current = baseOffset;
+    }
+    const barIndex = Math.round((observedMs - baseOffset) / barDurationMs);
+    const delta = observedMs - (baseOffset + barIndex * barDurationMs);
+    downbeatDeltasRef.current = [...downbeatDeltasRef.current, delta].slice(-8);
+    const ordered = [...downbeatDeltasRef.current].sort((left, right) => left - right);
+    const stable =
+      ordered.length >= 5 ? ordered.slice(1, -1) : ordered;
+    const average =
+      stable.reduce((total, value) => total + value, 0) / stable.length;
+    setOffsetMs(Math.round(baseOffset + average));
+    setDownbeatTapCount(downbeatDeltasRef.current.length);
+    setDownbeatTapSnapped(snapped);
+  };
+
+  const startGridAudition = (
+    targetOffset = offsetMs,
+    targetMeter = meter,
+  ) => {
+    if (!analysis || !Number.isFinite(bpm) || bpm <= 1) return;
+    const barDurationMs = (60_000 / bpm) * targetMeter;
+    let startMs = targetOffset;
+    if (startMs < 0) {
+      startMs += Math.ceil(-startMs / barDurationMs) * barDurationMs;
+    }
+    if (startMs >= analysis.duration_ms) {
+      startMs = Math.max(0, analysis.duration_ms - barDurationMs * 2);
+    }
+    const endMs = Math.min(
+      analysis.duration_ms,
+      startMs + barDurationMs * 2,
+    );
+    const auditionRange = {
+      startMs: Math.max(0, Math.round(startMs)),
+      endMs: Math.max(0, Math.round(endMs)),
+    };
+    onSelectionChange(auditionRange);
+    window.requestAnimationFrame(() => {
+      waveformRef.current?.audition(
+        auditionRange.startMs,
+        auditionRange.endMs,
+        { loop: true, metronome: true },
+      );
+    });
+  };
+
+  const chooseMeterCandidate = (candidate: MeterCandidate) => {
+    setMeter(candidate.numerator);
+    setMeterDenominator(candidate.denominator);
+    setOffsetMs(candidate.suggested_offset_ms);
+    resetDownbeatTap();
+    startGridAudition(candidate.suggested_offset_ms, candidate.numerator);
+  };
+
+  const chooseOffsetCandidate = (candidate: OffsetCandidate) => {
+    setOffsetMs(candidate.offset_ms);
+    resetDownbeatTap();
+    startGridAudition(candidate.offset_ms, meter);
   };
 
   if (!analysis) {
@@ -193,23 +440,17 @@ export function TimingPanel({
     );
   }
 
-  const confidence = Math.round(analysis.confidence * 100);
-  const offsetMin = Math.min(-2_000, offsetMs - 500);
-  const offsetMax = Math.max(2_000, offsetMs + 500);
-  const displayedTimingPoints =
-    timingPoints.length > 0
-      ? timingPoints.map((point, index) =>
-          index === 0 ? { ...point, bpm, offset_ms: offsetMs, meter } : point,
-        )
-      : [
-          {
-            bpm,
-            offset_ms: offsetMs,
-            meter,
-            confidence: 1,
-            source: "manual" as const,
-          },
-        ];
+  const meterConfidence =
+    analysis.meter_confidence || meterCandidates[0]?.confidence || 0;
+  const offsetConfidence =
+    analysis.offset_confidence || activeOffsetCandidates[0]?.confidence || 0;
+  const combinedConfidence =
+    (analysis.confidence + meterConfidence + offsetConfidence) / 3;
+  const confidence = Math.round(combinedConfidence * 100);
+  const displayedTimingPoints = previewTimingPoints;
+  const hasAutomaticTimingAssist =
+    (analysis.meter_candidates ?? []).length >= 3 &&
+    (analysis.offset_candidates ?? []).length >= 2;
 
   const submitTiming = async () => {
     const submittedPoints =
@@ -221,6 +462,7 @@ export function TimingPanel({
                   bpm,
                   offset_ms: offsetMs,
                   meter,
+                  meter_denominator: meterDenominator,
                   confidence: 1,
                   source: "manual" as const,
                 }
@@ -231,6 +473,7 @@ export function TimingPanel({
               bpm,
               offset_ms: offsetMs,
               meter,
+              meter_denominator: meterDenominator,
               confidence: 1,
               source: "manual" as const,
             },
@@ -245,6 +488,7 @@ export function TimingPanel({
       bpm,
       offset_ms: offsetMs,
       meter,
+      meter_denominator: meterDenominator,
       timing_points: submittedPoints,
       confirmed: true,
     });
@@ -269,6 +513,26 @@ export function TimingPanel({
     );
   };
 
+  const updateAnchorMeter = (
+    index: number,
+    nextMeter: number,
+    nextDenominator: 4 | 8,
+  ) => {
+    setTimingPoints((points) =>
+      points.map((point, pointIndex) =>
+        pointIndex === index
+          ? {
+              ...point,
+              meter: nextMeter,
+              meter_denominator: nextDenominator,
+              confidence: 1,
+              source: "manual",
+            }
+          : point,
+      ),
+    );
+  };
+
   const addTimingAnchor = () => {
     const currentPoints =
       timingPoints.length > 0
@@ -278,6 +542,7 @@ export function TimingPanel({
               bpm,
               offset_ms: offsetMs,
               meter,
+              meter_denominator: meterDenominator,
               confidence: 1,
               source: "manual" as const,
             },
@@ -299,6 +564,7 @@ export function TimingPanel({
         bpm,
         offset_ms: uniqueOffset,
         meter,
+        meter_denominator: meterDenominator,
         confidence: 1,
         source: "manual" as const,
       },
@@ -312,18 +578,29 @@ export function TimingPanel({
           <span className="eyebrow">TIMING WORKBENCH</span>
           <h2>先把拍子对齐，再让规则开始工作</h2>
           <p>
-            候选 BPM 只是起点。试听节拍、调整 offset，并确认第一拍位置。
+            系统先判断速度、拍号和首拍位置；你只需要听两小节，选更贴音乐的方案。
           </p>
+          <div className="timing-confidence-strip">
+            <span>
+              BPM <b>{Math.round(analysis.confidence * 100)}%</b>
+            </span>
+            <span>
+              拍号 <b>{Math.round(meterConfidence * 100)}%</b>
+            </span>
+            <span>
+              Offset <b>{Math.round(offsetConfidence * 100)}%</b>
+            </span>
+          </div>
         </div>
         <div
           className={`confidence-dial ${
-            analysis.confidence < 0.65 ? "is-low" : ""
+            combinedConfidence < 0.65 ? "is-low" : ""
           }`}
           style={{ "--confidence": `${confidence * 3.6}deg` } as React.CSSProperties}
         >
           <div>
             <b>{confidence}%</b>
-            <span>{confidenceLabel(analysis.confidence)}</span>
+            <span>{confidenceLabel(combinedConfidence)}</span>
           </div>
         </div>
       </section>
@@ -343,12 +620,14 @@ export function TimingPanel({
       )}
 
       <WaveformTimeline
+        ref={waveformRef}
         audioUrl={audioUrl}
         durationMs={analysis.duration_ms}
         waveformPeaks={analysis.waveform_peaks}
-        beats={analysis.beats}
+        beats={previewBeats}
         selection={selection}
         onSelectionChange={onSelectionChange}
+        onTimeChange={setCurrentMs}
       />
 
       {analysis.sections.length > 0 && (
@@ -419,6 +698,106 @@ export function TimingPanel({
           ))}
         </div>
 
+        <section className="meter-assistant">
+          <header>
+            <div>
+              <span className="eyebrow">AUTO METER</span>
+              <strong>拍号不用猜，听重音选方案</strong>
+              <small>
+                自动候选按重音循环排序；节拍器会在每小节第一拍发出更高、更响的声音。
+              </small>
+            </div>
+            <div className="meter-assistant-actions">
+              {!hasAutomaticTimingAssist && (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => void onAnalyze()}
+                  disabled={busy}
+                >
+                  {busy ? (
+                    <LoaderCircle className="spin" size={15} />
+                  ) : (
+                    <Sparkles size={15} />
+                  )}
+                  重新分析候选
+                </button>
+              )}
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => startGridAudition()}
+              >
+                <AudioLines size={15} />
+                试听当前两小节
+              </button>
+            </div>
+          </header>
+          <div className="meter-candidate-grid">
+            {meterCandidates.slice(0, 3).map((candidate, index) => {
+              const selected =
+                candidate.numerator === meter &&
+                candidate.denominator === meterDenominator;
+              return (
+                <button
+                  type="button"
+                  className={`meter-candidate ${selected ? "is-selected" : ""}`}
+                  key={`${candidate.numerator}/${candidate.denominator}-${candidate.phase}`}
+                  onClick={() => chooseMeterCandidate(candidate)}
+                >
+                  <span>
+                    {index === 0 ? "自动推荐" : `候选 ${index + 1}`}
+                    <b>{Math.round(candidate.confidence * 100)}%</b>
+                  </span>
+                  <strong>
+                    {meterSignature(
+                      candidate.numerator,
+                      candidate.denominator,
+                    )}
+                  </strong>
+                  <small>{candidate.reason}</small>
+                  <i>
+                    <em
+                      style={{
+                        width: `${Math.max(4, candidate.confidence * 100)}%`,
+                      }}
+                    />
+                  </i>
+                  {selected && <Check size={14} />}
+                </button>
+              );
+            })}
+          </div>
+          <div className="downbeat-tap">
+            <button type="button" onPointerDown={registerDownbeatTap}>
+              <MousePointerClick size={17} />
+              TAP 小节第一拍
+            </button>
+            <div>
+              <strong>
+                {downbeatTapCount > 0
+                  ? `已采样 ${downbeatTapCount} 次 · ${offsetMs}ms`
+                  : "音乐播放时，只在每小节第一拍点按"}
+              </strong>
+              <span>
+                {downbeatTapCount > 0
+                  ? downbeatTapSnapped
+                    ? "已吸附到附近真实起音，降低手速误差"
+                    : "附近没有明显起音，本次保留人工 Tap"
+                  : "它判断小节相位；最后的毫秒精度由自动 Offset 候选完成"}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="tap-reset"
+              aria-label="清除小节首拍 Tap"
+              onClick={resetDownbeatTap}
+            >
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        </section>
+
         <div className="timing-form-grid">
           <label className="field">
             <span>BPM</span>
@@ -438,12 +817,20 @@ export function TimingPanel({
           <label className="field">
             <span>拍号</span>
             <select
-              value={meter}
-              onChange={(event) => setMeter(Number(event.target.value))}
+              value={meterSignature(meter, meterDenominator)}
+              onChange={(event) => {
+                const option = METER_OPTIONS.find(
+                  (candidate) => candidate.label === event.target.value,
+                );
+                if (!option) return;
+                setMeter(option.numerator);
+                setMeterDenominator(option.denominator);
+                resetDownbeatTap();
+              }}
             >
-              {[3, 4, 5, 6, 7, 8].map((value) => (
-                <option value={value} key={value}>
-                  {value}/4
+              {METER_OPTIONS.map((option) => (
+                <option value={option.label} key={option.label}>
+                  {option.label}
                 </option>
               ))}
             </select>
@@ -478,8 +865,10 @@ export function TimingPanel({
             <div>
               <TimerReset size={17} />
               <span>
-                <b>Offset</b>
-                <small>节拍整体相对音频的偏移</small>
+                <b>Offset 自动对齐</b>
+                <small>
+                  起音匹配可信度 {Math.round(offsetConfidence * 100)}%
+                </small>
               </span>
             </div>
             <div className="input-with-unit compact">
@@ -492,19 +881,73 @@ export function TimingPanel({
               <em>ms</em>
             </div>
           </div>
-          <input
-            className="accent-range"
-            type="range"
-            min={offsetMin}
-            max={offsetMax}
-            step={1}
-            value={clamp(offsetMs, offsetMin, offsetMax)}
-            onChange={(event) => setOffsetMs(Number(event.target.value))}
-          />
-          <div className="range-scale">
-            <span>{offsetMin}ms</span>
-            <span>0</span>
-            <span>+{offsetMax}ms</span>
+
+          <div className="offset-candidate-grid">
+            {activeOffsetCandidates.slice(0, 3).map((candidate, index) => (
+              <button
+                type="button"
+                className={
+                  Math.abs(candidate.offset_ms - offsetMs) <= 1
+                    ? "is-selected"
+                    : ""
+                }
+                key={`${candidate.offset_ms}-${candidate.delta_ms}-${index}`}
+                onClick={() => chooseOffsetCandidate(candidate)}
+              >
+                <span>{index === 0 ? "A · 自动推荐" : `候选 ${index + 1}`}</span>
+                <strong>{candidate.offset_ms}ms</strong>
+                <small>
+                  {Math.round(candidate.confidence * 100)}% 可信 · 预计误差 ±
+                  {Math.round(candidate.estimated_error_ms)}ms
+                </small>
+                {Math.abs(candidate.offset_ms - offsetMs) <= 1 && (
+                  <Check size={14} />
+                )}
+              </button>
+            ))}
+          </div>
+
+          <div className="offset-fine-tune">
+            <span>精调并立即试听</span>
+            <div>
+              {[-20, -10, -5, 5, 10, 20].map((delta) => (
+                <button
+                  type="button"
+                  key={delta}
+                  onClick={() => {
+                    const next = offsetMs + delta;
+                    setOffsetMs(next);
+                    resetDownbeatTap();
+                    startGridAudition(next, meter);
+                  }}
+                >
+                  {delta > 0 ? `+${delta}` : delta}ms
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="offset-compare">
+            <span>
+              A/B：两次试听会使用同一段音乐，只改变节拍点击位置。
+            </span>
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  const automatic = activeOffsetCandidates[0];
+                  if (automatic) chooseOffsetCandidate(automatic);
+                }}
+              >
+                <AudioLines size={14} /> A 自动
+              </button>
+              <button
+                type="button"
+                onClick={() => startGridAudition(offsetMs, meter)}
+              >
+                <AudioLines size={14} /> B 当前 {offsetMs}ms
+              </button>
+            </div>
           </div>
         </div>
 
@@ -563,20 +1006,34 @@ export function TimingPanel({
                   </div>
                 </label>
                 <label>
-                  <span>拍号</span>
-                  <select
-                    value={point.meter}
-                    onChange={(event) => {
-                      const value = Number(event.target.value);
-                      if (index === 0) setMeter(value);
-                      else updateAnchor(index, "meter", value);
-                    }}
-                  >
-                    {[3, 4, 5, 6, 7, 8].map((value) => (
-                      <option value={value} key={value}>
-                        {value}/4
-                      </option>
-                    ))}
+                   <span>拍号</span>
+                   <select
+                     value={meterSignature(
+                       point.meter,
+                       point.meter_denominator ?? 4,
+                     )}
+                     onChange={(event) => {
+                       const option = METER_OPTIONS.find(
+                         (candidate) => candidate.label === event.target.value,
+                       );
+                       if (!option) return;
+                       if (index === 0) {
+                         setMeter(option.numerator);
+                         setMeterDenominator(option.denominator);
+                       } else {
+                         updateAnchorMeter(
+                           index,
+                           option.numerator,
+                           option.denominator,
+                         );
+                       }
+                     }}
+                   >
+                     {METER_OPTIONS.map((option) => (
+                       <option value={option.label} key={option.label}>
+                         {option.label}
+                       </option>
+                     ))}
                   </select>
                 </label>
                 {index > 0 ? (

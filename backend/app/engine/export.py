@@ -103,7 +103,12 @@ def serialize_osu(
     ):
         raise ChartValidationError(["Timing points are not sorted."])
 
-    overall_difficulty = min(10.0, 2.5 + repaired.profile.difficulty * 0.7)
+    # osu!'s OD field remains 0-10 even though PulseForge exposes a wider
+    # 1-20 generation scale.
+    overall_difficulty = min(
+        10.0,
+        2.5 + repaired.profile.difficulty * 0.375,
+    )
     lines = [
         "osu file format v14",
         "",
