@@ -7,14 +7,16 @@ PulseForge Mania 是一个完全本地运行的 osu!mania 自动制谱工具。�
 ## 能做什么
 
 - 导入 MP3、OGG、WAV、FLAC、M4A。
-- 自动分析 BPM、offset、局部变速、强度段落和候选音符。
+- 自动分析 BPM、拍号、offset、局部变速、强度段落和候选音符，并分别给出可信度。
 - 分析运行在受监督的单独进程中；中断后可从已完成阶段继续。
-- 手动确认 BPM、拍号、offset，并为变速音乐添加 timing 锚点。
-- 分开控制难度、混乱度、LN、Chord、Jack、细分和左右手负载。
-- 使用独立的 4K 与 7K Pattern Pack，支持 Balanced、Readable、Stream、Jack、Chordjack、LN Flow 和 O2Jam 风格。
+- 用两小节重音试听选择拍号候选，用 onset 吸附、A/B 试听和 ±5–20ms 精调确认 offset；仍可手动添加变速 timing 锚点。
+- 使用 1–20 难度曲线；4K 与 7K 分别校准平均/峰值负载，高难会按需自动解锁 1/24 与 1/32 局部细分。
+- 分开控制混乱度、LN、Chord、Jack、细分和左右手负载。
+- 使用独立的 4K 与 7K Pattern Pack，支持 Balanced、Readable、Stream、Chordstream、Jack、Chordjack、LN Flow、Tech、Hybrid 和 O2Jam 主技能，并可添加一个辅助技能。
+- 以段落和四小节乐句分配密度；重复段落复用 Pattern 骨架后再镜像或变形。
 - 同一配置生成最多三个确定性变体。
 - 锁定满意段落，只对选区执行更难、更简单、更规整或更混乱的重生成。
-- 查看 NPS、Jack、Chord、LN、轨道分布和熵等质量指标。
+- 查看平均/持续/峰值 NPS、目标负载、快速同轨重叠、Jack、Chord、LN、轨道分布和熵等质量指标。
 - 导出 `.osu v14` 和包含音频及多个难度的 `.osz`。
 
 导出实现遵循 osu! 官方的 [`.osu` 文件格式说明](https://osu.ppy.sh/wiki/en/Client/File_formats/osu_%28file_format%29)。
@@ -36,8 +38,8 @@ PulseForge Mania 是一个完全本地运行的 osu!mania 自动制谱工具。�
 ## 基本流程
 
 1. 导入你有权使用的音乐，等待本地快速分析。
-2. 打开节拍器，比较半速/原速/双速候选，校准 BPM、offset、拍号和必要的变速锚点。
-3. 选择 4K/7K、难度、混乱度、风格、LN 和 seed，生成 1–3 个变体。
+2. 比较半速/原速/双速 BPM；试听自动拍号候选的两小节重音，再对 Offset 自动方案做 A/B 试听，最后确认必要的变速锚点。
+3. 选择 4K/7K、1–20 难度、混乱度、主/辅技能、LN 和 seed，生成 1–3 个变体。
 4. 在波形框选小节，局部执行更简单、更难、更规整、更混乱或 LN 调整；满意部分可锁定。
 5. 单独导出 `.osu`，或勾选多个难度后导出含音频的 `.osz`。
 
@@ -70,7 +72,7 @@ npm run build
 
 项目保存在 `data/projects/<project-id>/`，包括：
 
-- `project.json`：项目与音频元数据。
+- `manifest.json`：项目与音频元数据。
 - `analysis.json`：与难度无关的音乐分析缓存。
 - `analysis-checkpoints/*.npz`：可校验、可中断续跑的 decode / HPSS / onset / beat 阶段缓存。
 - `charts/*.json`：谱面、配置、锁定区间和质量报告。

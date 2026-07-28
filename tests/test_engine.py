@@ -142,11 +142,148 @@ def test_difficulty_increases_note_count_monotonically(keys: int) -> None:
                 ),
             )[0].notes
         )
-        for difficulty in range(1, 11)
+        for difficulty in range(1, 21)
     ]
 
     assert counts == sorted(counts)
-    assert counts[-1] > counts[0] * 3
+    assert counts[-1] > counts[0] * 6
+
+
+@pytest.mark.parametrize("keys", [4, 7])
+def test_extreme_difficulty_has_a_distinct_load_ceiling(keys: int) -> None:
+    analysis = make_analysis()
+    base = ChartProfile(
+        keys=keys,
+        difficulty=10,
+        style=ChartStyle.BALANCED,
+        min_subdivision=8,
+        max_chord_size=3 if keys == 4 else 4,
+        seed=17,
+    )
+    high = generate_charts(
+        "difficulty-ceiling",
+        analysis,
+        base.model_copy(update={"difficulty": 20}),
+    )[0]
+    middle = generate_charts("difficulty-ceiling", analysis, base)[0]
+
+    assert high.quality.average_nps > middle.quality.average_nps * 1.8
+    assert high.quality.peak_nps > middle.quality.peak_nps * 1.6
+    assert high.quality.difficulty_score > middle.quality.difficulty_score
+    assert high.quality.target_average_nps > middle.quality.target_average_nps
+    assert high.quality.hard_errors == []
+
+
+def test_phrase_envelope_makes_peak_sections_heavier_than_calm_sections() -> None:
+    analysis = make_analysis()
+    chart = generate_charts(
+        "phrase-envelope",
+        analysis,
+        ChartProfile(difficulty=15, min_subdivision=8, seed=22),
+    )[0]
+    sections = {
+        metric.section_id: metric for metric in chart.quality.section_metrics
+    }
+
+    assert sections["peak"].average_nps > sections["intro"].average_nps * 1.35
+    assert sections["peak"].peak_nps > sections["intro"].peak_nps
+
+
+def test_auto_subdivision_unlocks_local_high_difficulty_bursts() -> None:
+    analysis = make_analysis()
+    automatic = generate_charts(
+        "auto-grid",
+        analysis,
+        ChartProfile(
+            difficulty=20,
+            min_subdivision=8,
+            auto_subdivision=True,
+            chord_ratio=0,
+            ln_ratio=0,
+            seed=5,
+        ),
+    )[0]
+    fixed = generate_charts(
+        "auto-grid",
+        analysis,
+        ChartProfile(
+            difficulty=20,
+            min_subdivision=8,
+            auto_subdivision=False,
+            chord_ratio=0,
+            ln_ratio=0,
+            seed=5,
+        ),
+    )[0]
+
+    assert len(automatic.notes) > len(fixed.notes) * 2
+    assert any(note.beat.denominator >= 8 for note in automatic.notes)
+
+
+def test_skill_identities_change_pattern_grammar_not_only_density() -> None:
+    analysis = make_analysis()
+    common = {
+        "difficulty": 20,
+        "min_subdivision": 8,
+        "max_jack": 12,
+        "max_chord_size": 3,
+        "seed": 44,
+    }
+    stream = generate_charts(
+        "skill-identity",
+        analysis,
+        ChartProfile(style=ChartStyle.STREAM, **common),
+    )[0]
+    chordjack = generate_charts(
+        "skill-identity",
+        analysis,
+        ChartProfile(style=ChartStyle.CHORDJACK, **common),
+    )[0]
+    ln_flow = generate_charts(
+        "skill-identity",
+        analysis,
+        ChartProfile(style=ChartStyle.LN_FLOW, **common),
+    )[0]
+    jack = generate_charts(
+        "skill-identity",
+        analysis,
+        ChartProfile(
+            style=ChartStyle.JACK,
+            chord_ratio=0,
+            ln_ratio=0,
+            **common,
+        ),
+    )[0]
+
+    assert chordjack.quality.chord_ratio > stream.quality.chord_ratio * 2
+    assert ln_flow.quality.ln_count > stream.quality.ln_count * 3
+    assert jack.quality.max_jack >= 4
+    assert stream.quality.skill_signature == "stream"
+    assert chordjack.quality.fast_overlap_ratio > stream.quality.fast_overlap_ratio
+
+
+def test_secondary_skill_is_deterministic_and_visible_in_quality_report() -> None:
+    analysis = make_analysis()
+    profile = ChartProfile(
+        difficulty=15,
+        style=ChartStyle.STREAM,
+        secondary_style=ChartStyle.TECH,
+        min_subdivision=16,
+        seed=61,
+    )
+    chart = generate_charts("secondary-skill", analysis, profile)[0]
+    repeated = generate_charts("secondary-skill", analysis, profile)[0]
+    pure = generate_charts(
+        "secondary-skill",
+        analysis,
+        profile.model_copy(update={"secondary_style": None}),
+    )[0]
+
+    assert chart == repeated
+    assert chart.quality.skill_signature == "stream + tech"
+    assert [
+        (note.time_ms, note.lane) for note in chart.notes
+    ] != [(note.time_ms, note.lane) for note in pure.notes]
 
 
 def test_chaos_changes_arrangement_without_changing_density() -> None:

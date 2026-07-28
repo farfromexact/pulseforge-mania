@@ -1207,6 +1207,28 @@ summary:focus-visible {
   font-size: clamp(23px, 3vw, 36px);
 }
 
+.timing-confidence-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 14px;
+}
+
+.timing-confidence-strip span {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  color: var(--subtle);
+  font-size: 8px;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.timing-confidence-strip b {
+  margin-left: 4px;
+  color: var(--text);
+  font-family: "DM Mono", monospace;
+}
+
 .confidence-dial {
   display: grid;
   flex: 0 0 auto;
@@ -1539,6 +1561,167 @@ summary:focus-visible {
   background: var(--lime-soft);
 }
 
+.meter-assistant {
+  margin-bottom: 18px;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background:
+    linear-gradient(135deg, rgba(113, 215, 255, 0.045), transparent 45%),
+    rgba(255, 255, 255, 0.012);
+}
+
+.meter-assistant > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.meter-assistant > header strong,
+.meter-assistant > header small {
+  display: block;
+}
+
+.meter-assistant > header strong {
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.meter-assistant > header small {
+  max-width: 620px;
+  margin-top: 4px;
+  color: var(--subtle);
+  font-size: 8px;
+  line-height: 1.5;
+}
+
+.meter-assistant-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 7px;
+}
+
+.meter-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.meter-candidate {
+  position: relative;
+  min-height: 118px;
+  padding: 12px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  text-align: left;
+  background: rgba(0, 0, 0, 0.18);
+}
+
+.meter-candidate > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--subtle);
+  font-size: 8px;
+}
+
+.meter-candidate > span b {
+  color: var(--cyan);
+  font-family: "DM Mono", monospace;
+}
+
+.meter-candidate > strong,
+.meter-candidate > small {
+  display: block;
+}
+
+.meter-candidate > strong {
+  margin-top: 9px;
+  color: var(--text);
+  font-family: "DM Mono", monospace;
+  font-size: 25px;
+}
+
+.meter-candidate > small {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.meter-candidate > i {
+  display: block;
+  height: 3px;
+  margin-top: 11px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.meter-candidate > i em {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--cyan), var(--lime));
+}
+
+.meter-candidate > svg {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  color: var(--lime);
+}
+
+.meter-candidate.is-selected {
+  border-color: rgba(215, 255, 79, 0.34);
+  background: var(--lime-soft);
+}
+
+.downbeat-tap {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px;
+  border: 1px dashed rgba(113, 215, 255, 0.22);
+  border-radius: 9px;
+  background: rgba(113, 215, 255, 0.025);
+}
+
+.downbeat-tap > button:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  border: 1px solid rgba(113, 215, 255, 0.25);
+  border-radius: 8px;
+  color: var(--cyan);
+  font-size: 8px;
+  font-weight: 700;
+  background: var(--cyan-soft);
+}
+
+.downbeat-tap strong,
+.downbeat-tap span {
+  display: block;
+}
+
+.downbeat-tap strong {
+  font-size: 9px;
+}
+
+.downbeat-tap span {
+  margin-top: 3px;
+  color: var(--subtle);
+  font-size: 8px;
+  line-height: 1.4;
+}
+
 .timing-form-grid,
 .form-grid,
 .advanced-grid {
@@ -1711,6 +1894,97 @@ summary:focus-visible {
   margin-top: 2px;
   color: var(--subtle);
   font-size: 8px;
+}
+
+.offset-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.offset-candidate-grid button {
+  position: relative;
+  min-height: 82px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--muted);
+  text-align: left;
+  background: rgba(0, 0, 0, 0.17);
+}
+
+.offset-candidate-grid button span,
+.offset-candidate-grid button small {
+  display: block;
+  font-size: 8px;
+}
+
+.offset-candidate-grid button strong {
+  display: block;
+  margin: 7px 0 3px;
+  color: var(--text);
+  font-family: "DM Mono", monospace;
+  font-size: 16px;
+}
+
+.offset-candidate-grid button svg {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  color: var(--lime);
+}
+
+.offset-candidate-grid button.is-selected {
+  border-color: rgba(215, 255, 79, 0.34);
+  background: var(--lime-soft);
+}
+
+.offset-fine-tune,
+.offset-compare {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+.offset-fine-tune > span,
+.offset-compare > span {
+  color: var(--subtle);
+  font-size: 8px;
+  line-height: 1.45;
+}
+
+.offset-fine-tune > div,
+.offset-compare > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.offset-fine-tune button,
+.offset-compare button {
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  font-family: "DM Mono", monospace;
+  font-size: 8px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.offset-compare button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--cyan);
+  font-family: inherit;
+  background: var(--cyan-soft);
 }
 
 input[type="range"] {
@@ -2162,6 +2436,30 @@ input[type="range"].cyan::-webkit-slider-thumb {
 
 .style-picker small {
   margin-top: 3px;
+  color: var(--subtle);
+  font-size: 7px;
+  line-height: 1.35;
+}
+
+.secondary-skill {
+  padding-top: 2px;
+}
+
+.checkbox-field {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+
+.checkbox-field > input[type="checkbox"] {
+  width: 18px;
+  min-height: 18px;
+  padding: 0;
+  accent-color: var(--lime);
+}
+
+.checkbox-field > small {
+  grid-column: 1 / -1;
   color: var(--subtle);
   font-size: 7px;
   line-height: 1.35;
@@ -3077,6 +3375,7 @@ input[type="range"].cyan::-webkit-slider-thumb {
   .profile-panel > .section-heading,
   .profile-panel > .key-switch,
   .profile-panel > .style-picker,
+  .profile-panel > .secondary-skill,
   .profile-panel > .advanced-settings,
   .profile-panel > .generate-button,
   .profile-panel > .generation-note {
@@ -3154,11 +3453,37 @@ input[type="range"].cyan::-webkit-slider-thumb {
 
   .feature-row,
   .bpm-candidates,
+  .meter-candidate-grid,
+  .offset-candidate-grid,
   .timing-form-grid,
   .variant-list,
   .metric-grid,
   .report-columns {
     grid-template-columns: 1fr;
+  }
+
+  .meter-assistant > header,
+  .offset-fine-tune,
+  .offset-compare {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .meter-assistant-actions {
+    flex-wrap: wrap;
+  }
+
+  .downbeat-tap {
+    grid-template-columns: 1fr 30px;
+  }
+
+  .downbeat-tap > button:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .offset-fine-tune > div,
+  .offset-compare > div {
+    justify-content: flex-start;
   }
 
   .analysis-hero {

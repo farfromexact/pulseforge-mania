@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 from bisect import bisect_left, bisect_right, insort
@@ -16,12 +17,23 @@ from ..models import (
     Chart,
     ChartNote,
     ChartProfile,
+    ChartStyle,
     LockedRange,
     LockRangeRequest,
     RegenerateRequest,
 )
 from .patterns import PatternPack, PatternTemplate, get_pattern_pack
 from .quality import build_quality_report
+from .difficulty import (
+    active_styles,
+    difficulty_progress,
+    effective_chord_ratio,
+    effective_ln_ratio,
+    effective_subdivision,
+    expected_chord_size,
+    expected_notes_per_moment,
+    target_average_nps,
+)
 from .timing import (
     TimingMap,
     as_fraction,
@@ -70,6 +82,8 @@ class _Moment:
     time_ms: int
     bar: int
     section_id: str | None
+    section_label: str
+    section_intensity: float
     repeat_group: str | None
     strength: float
     source: str
@@ -102,28 +116,132 @@ class _DraftNote:
     end_time_ms: int | None = None
 
 
-_STYLE_DENSITY = {
-    "readable": 0.88,
-    "balanced": 1.0,
-    "stream": 1.08,
-    "jack": 0.96,
-    "chordjack": 0.84,
-    "ln_flow": 0.94,
-    "o2jam": 1.0,
-}
-
 _PERCUSSIVE_SOURCES = frozenset(
     {"percussive", "low", "mid", "high", "beat"}
 )
 
+_SECTION_DENSITY = {
+    "intro": 0.68,
+    "calm": 0.78,
+    "build": 1.02,
+    "peak": 1.28,
+    "break": 0.52,
+    "outro": 0.72,
+}
+
+_PHRASE_PULSE = (0.82, 0.94, 1.04, 1.20)
+
 
 def _section_for_time(
     analysis: AnalysisResult, time_ms: int
-) -> tuple[str | None, str | None, float]:
+) -> tuple[str | None, str | None, float, str]:
     for section in analysis.sections:
         if section.start_ms <= time_ms < section.end_ms:
-            return section.id, section.repeat_group, section.intensity
-    return None, None, 0.5
+            return (
+                section.id,
+                section.repeat_group,
+                section.intensity,
+                section.label,
+            )
+    return None, None, 0.5, "calm"
+
+
+def _bar_density_weights(
+    by_bar: dict[int, list[_Moment]],
+) -> dict[int, float]:
+    first_bar_by_section: dict[str | None, int] = {}
+    for bar, bar_moments in sorted(by_bar.items()):
+        section_id = bar_moments[0].section_id
+        first_bar_by_section.setdefault(section_id, bar)
+
+    weights: dict[int, float] = {}
+    for bar, bar_moments in by_bar.items():
+        representative = bar_moments[0]
+        local_bar = bar - first_bar_by_section[representative.section_id]
+        intensity = sum(moment.strength for moment in bar_moments) / len(
+            bar_moments
+        )
+        section_intensity = representative.section_intensity
+        # Section labels establish macro contrast. The four-bar pulse gives
+        # phrases a readable arrival point instead of uniform whole-song NPS.
+        section_weight = _SECTION_DENSITY.get(
+            representative.section_label,
+            0.8,
+        )
+        phrase_weight = _PHRASE_PULSE[local_bar % len(_PHRASE_PULSE)]
+        evidence_weight = 0.72 + min(1.0, intensity) * 0.28
+        # The score contains section intensity and musical evidence. Keep its
+        # contribution deliberately small so a single hot onset cannot starve
+        # the rest of a phrase.
+        score_weight = 0.92 + min(1.0, section_intensity) * 0.16
+        weights[bar] = max(
+            0.08,
+            section_weight * phrase_weight * evidence_weight * score_weight,
+        )
+    return weights
+
+
+def _weighted_bar_targets(
+    by_bar: dict[int, list[_Moment]],
+    target: int,
+) -> dict[int, int]:
+    if not by_bar or target <= 0:
+        return {bar: 0 for bar in by_bar}
+    target = min(target, sum(len(values) for values in by_bar.values()))
+    weights = _bar_density_weights(by_bar)
+    quotas = {bar: 0 for bar in by_bar}
+    queue: list[tuple[float, int]] = []
+    for bar, weight in weights.items():
+        # Weighted fair queuing: each next note is assigned to the bar whose
+        # normalized load is currently smallest. This is deterministic and
+        # reaches the exact target without rounding drift.
+        heapq.heappush(queue, (1.0 / weight, bar))
+    assigned = 0
+    while queue and assigned < target:
+        _, bar = heapq.heappop(queue)
+        if quotas[bar] >= len(by_bar[bar]):
+            continue
+        quotas[bar] += 1
+        assigned += 1
+        if quotas[bar] < len(by_bar[bar]):
+            heapq.heappush(
+                queue,
+                ((quotas[bar] + 1) / weights[bar], bar),
+            )
+    return quotas
+
+
+def _select_phrase_moments(
+    moments: Sequence[_Moment],
+    profile: ChartProfile,
+    selection_duration_ms: int,
+) -> list[_Moment]:
+    if not moments:
+        return []
+    target_objects = round(
+        max(0.001, selection_duration_ms / 1_000)
+        * target_average_nps(profile)
+    )
+    target = round(target_objects / expected_notes_per_moment(profile))
+    target = max(min(profile.keys, len(moments)), min(len(moments), target))
+    by_bar: dict[int, list[_Moment]] = defaultdict(list)
+    for moment in moments:
+        by_bar[moment.bar].append(moment)
+    targets = _weighted_bar_targets(by_bar, target)
+    selected: list[_Moment] = []
+    for bar, bar_moments in sorted(by_bar.items()):
+        quota = targets[bar]
+        ranked = sorted(
+            bar_moments,
+            key=lambda value: (
+                -value.score,
+                value.time_ms,
+                value.beat.numerator,
+                value.beat.denominator,
+            ),
+        )
+        selected.extend(ranked[:quota])
+    return sorted(selected, key=lambda value: (value.beat, value.time_ms))
 
 
 def _candidate_evidence(
@@ -214,7 +332,7 @@ def _grid_moments(
         return []
 
     timing = TimingMap.from_analysis(analysis)
-    slots = subdivision_slots(profile.min_subdivision)
+    slots = subdivision_slots(effective_subdivision(profile))
     evidence = _candidate_evidence(
         analysis,
         timing,
@@ -241,12 +359,19 @@ def _grid_moments(
         if phase_slot == 0:
             predictability = 1.0
         elif slots % 2 == 0 and phase_slot == slots // 2:
-            predictability = 0.67
+            predictability = 0.72
+        elif slots % 4 == 0 and phase_slot % (slots // 4) == 0:
+            predictability = 0.56
+        elif slots % 3 == 0 and phase_slot % (slots // 3) == 0:
+            predictability = 0.52
         else:
-            predictability = 0.38
+            predictability = 0.30
 
         evidence_strength, source = evidence.get(beat, (0.0, "grid"))
-        section_id, repeat_group, intensity = _section_for_time(analysis, time_ms)
+        section_id, repeat_group, intensity, section_label = _section_for_time(
+            analysis,
+            time_ms,
+        )
         beat_index = max(0, int(beat))
         detected_beat = beat_strength.get(beat_index, 0.45)
         stable_jitter = _stable_unit(
@@ -275,6 +400,8 @@ def _grid_moments(
                 time_ms=time_ms,
                 bar=timing.bar_index(beat),
                 section_id=section_id,
+                section_label=section_label,
+                section_intensity=intensity,
                 repeat_group=repeat_group,
                 strength=max(evidence_strength, detected_beat),
                 source=source,
@@ -285,32 +412,11 @@ def _grid_moments(
     if not moments:
         return []
 
-    density = (0.075 + profile.difficulty * 0.078) * _STYLE_DENSITY[
-        profile.style.value
-    ]
-    density = max(0.08, min(0.96, density))
-    target = max(min(profile.keys, len(moments)), round(len(moments) * density))
-    if profile.max_nps is not None:
-        seconds = max(0.001, selection_duration_ms / 1_000)
-        expected_notes_per_moment = 1.0 + min(
-            profile.chord_ratio, 0.8
-        ) * max(1, profile.max_chord_size - 1)
-        cap = max(
-            1,
-            math.floor(profile.max_nps * seconds / expected_notes_per_moment),
-        )
-        target = min(target, cap)
-
-    selected = sorted(
+    return _select_phrase_moments(
         moments,
-        key=lambda value: (
-            -value.score,
-            value.time_ms,
-            value.beat.numerator,
-            value.beat.denominator,
-        ),
-    )[:target]
-    return sorted(selected, key=lambda value: (value.beat, value.time_ms))
+        profile,
+        selection_duration_ms,
+    )
 
 
 def _right_hand_share(counts: Sequence[int]) -> float:
@@ -378,10 +484,20 @@ def _pattern_variants(
     bar: int,
     profile: ChartProfile,
     keys: int,
+    motif_key: tuple[str, int] | None = None,
 ) -> Iterable[tuple[bool, int, int]]:
+    stable_key: object = motif_key if motif_key is not None else bar
     rotations = {0}
     if profile.chaos >= 25:
-        rotations.add(_stable_int(keys, profile.seed, bar, template.name, "rotation"))
+        rotations.add(
+            _stable_int(
+                keys,
+                profile.seed,
+                stable_key,
+                template.name,
+                "rotation",
+            )
+        )
     if profile.chaos >= 70:
         rotations.add(
             _stable_int(keys, profile.seed, bar, template.name, "rotation-high")
@@ -392,13 +508,79 @@ def _pattern_variants(
             offset = _stable_int(
                 len(template.lanes),
                 profile.seed,
-                bar,
+                stable_key,
                 template.name,
                 mirror,
                 rotation,
                 "offset",
             )
             yield mirror, rotation, offset
+
+
+def _style_penalty(
+    template: PatternTemplate,
+    profile: ChartProfile,
+) -> float:
+    styles = active_styles(profile)
+    if styles[0] in template.styles:
+        penalty = 0.0
+    elif len(styles) > 1 and styles[1] in template.styles:
+        penalty = 0.52
+    else:
+        penalty = 2.15
+
+    weights = [(styles[0], 1.0)]
+    if len(styles) > 1:
+        weights.append((styles[1], 0.42))
+    for style, weight in weights:
+        if style == ChartStyle.STREAM:
+            penalty += (1 - template.streaminess) * 0.88 * weight
+        elif style == ChartStyle.CHORDSTREAM:
+            penalty += (
+                (1 - template.streaminess) * 0.52
+                + (1 - template.chordiness) * 0.62
+            ) * weight
+        elif style == ChartStyle.JACK:
+            penalty += (1 - template.jackiness) * 0.92 * weight
+        elif style == ChartStyle.CHORDJACK:
+            penalty += (
+                (1 - template.jackiness) * 0.48
+                + (1 - template.chordiness) * 0.68
+            ) * weight
+        elif style == ChartStyle.LN_FLOW:
+            penalty += (1 - template.ln_affinity) * 0.92 * weight
+        elif style == ChartStyle.TECH:
+            penalty += (1 - template.technicality) * 0.92 * weight
+        elif style == ChartStyle.HYBRID:
+            identity = (
+                template.streaminess
+                + template.chordiness
+                + template.technicality
+            ) / 3
+            penalty += abs(identity - 0.58) * 0.55 * weight
+    return penalty
+
+
+def _source_lane_penalty(
+    bar_moments: Sequence[_Moment],
+    lanes: Sequence[int],
+    profile: ChartProfile,
+) -> float:
+    if profile.keys <= 1:
+        return 0.0
+    targets = {"low": 0.08, "mid": 0.50, "high": 0.92}
+    distances = [
+        abs(lane / (profile.keys - 1) - targets[moment.source])
+        for moment, lane in zip(bar_moments, lanes, strict=True)
+        if moment.source in targets
+    ]
+    if not distances:
+        return 0.0
+    strength = 0.34 if profile.keys == 7 else 0.20
+    if profile.style == ChartStyle.O2JAM:
+        strength += 0.18
+    strength *= 1.0 - profile.chaos / 250
+    return sum(distances) / len(distances) * strength
 
 
 def _assign_lanes(
@@ -412,6 +594,9 @@ def _assign_lanes(
     by_bar: dict[int, list[_Moment]] = defaultdict(list)
     for moment in moments:
         by_bar[moment.bar].append(moment)
+    first_bar_by_section: dict[str | None, int] = {}
+    for bar, bar_moments in sorted(by_bar.items()):
+        first_bar_by_section.setdefault(bar_moments[0].section_id, bar)
 
     beam: list[_BeamState] = [
         _BeamState(
@@ -423,14 +608,46 @@ def _assign_lanes(
             previous_pattern=None,
         )
     ]
-    target_complexity = 0.12 + profile.difficulty / 10 * 0.72
+    target_complexity = 0.16 + difficulty_progress(profile) * 0.82
     target_chaos = profile.chaos / 100
     for bar, bar_moments in sorted(by_bar.items()):
+        representative = bar_moments[0]
+        local_bar = bar - first_bar_by_section[representative.section_id]
+        motif_key = (
+            (representative.repeat_group, local_bar % 4)
+            if representative.repeat_group
+            else None
+        )
+        preferred_templates = [
+            template
+            for template in pack.templates
+            if any(style in template.styles for style in active_styles(profile))
+        ] or list(pack.templates)
+        motif_template = None
+        if motif_key is not None:
+            motif_template = preferred_templates[
+                _stable_int(
+                    len(preferred_templates),
+                    analysis.audio_sha256,
+                    profile.style.value,
+                    (
+                        profile.secondary_style.value
+                        if profile.secondary_style is not None
+                        else ""
+                    ),
+                    motif_key,
+                    "motif-template",
+                )
+            ].name
         expanded: list[_BeamState] = []
         for state in beam:
             for template in pack.templates:
                 for mirror, rotation, offset in _pattern_variants(
-                    template, bar, profile, pack.keys
+                    template,
+                    bar,
+                    profile,
+                    pack.keys,
+                    motif_key,
                 ):
                     lanes, counts, jack_run = _lane_sequence(
                         template,
@@ -444,19 +661,11 @@ def _assign_lanes(
                         prior_jack_run=state.jack_run,
                         prior_counts=state.lane_counts,
                     )
-                    style_penalty = (
-                        0.0 if profile.style in template.styles else 2.15
-                    )
+                    style_penalty = _style_penalty(template, profile)
                     complexity_penalty = abs(
                         template.complexity - target_complexity
                     ) * 1.25
                     chaos_penalty = abs(template.chaos - target_chaos) * 1.65
-                    if profile.style.value == "jack":
-                        style_penalty += (1 - template.jackiness) * 0.9
-                    if profile.style.value == "chordjack":
-                        style_penalty += (1 - template.chordiness) * 0.9
-                    if profile.style.value == "ln_flow":
-                        style_penalty += (1 - template.ln_affinity) * 0.9
 
                     repeated = state.previous_pattern == template.name
                     transition_penalty = (
@@ -470,25 +679,17 @@ def _assign_lanes(
                     occupied = sum(count > 0 for count in counts)
                     coverage_penalty = (profile.keys - occupied) / profile.keys * 0.45
 
-                    repeat_group = next(
-                        (
-                            moment.repeat_group
-                            for moment in bar_moments
-                            if moment.repeat_group is not None
-                        ),
-                        None,
+                    motif_penalty = (
+                        (1 - target_chaos) * 0.82
+                        if motif_template is not None
+                        and motif_template != template.name
+                        else 0.0
                     )
-                    motif_penalty = 0.0
-                    if repeat_group:
-                        target_index = _stable_int(
-                            len(pack.templates),
-                            analysis.audio_sha256,
-                            repeat_group,
-                            bar % max(1, analysis.meter),
-                            "motif",
-                        )
-                        if pack.templates[target_index].name != template.name:
-                            motif_penalty = (1 - target_chaos) * 0.18
+                    source_penalty = _source_lane_penalty(
+                        bar_moments,
+                        lanes,
+                        profile,
+                    )
 
                     jitter = _stable_unit(
                         analysis.audio_sha256,
@@ -506,6 +707,7 @@ def _assign_lanes(
                         + balance_penalty
                         + coverage_penalty
                         + motif_penalty
+                        + source_penalty
                         + jitter
                     )
                     additions = tuple(
@@ -546,17 +748,14 @@ def _add_chords(
         )
         for item in assigned
     ]
-    if (
-        not assigned
-        or profile.chord_ratio <= 0
-        or profile.max_chord_size <= 1
-    ):
+    chord_ratio = effective_chord_ratio(profile)
+    if not assigned or chord_ratio <= 0 or profile.max_chord_size <= 1:
         return drafts
 
     pack = get_pattern_pack(profile.keys)
     chord_count = min(
         len(assigned),
-        round(len(assigned) * profile.chord_ratio),
+        round(len(assigned) * chord_ratio),
     )
     ranked = sorted(
         assigned,
@@ -575,16 +774,22 @@ def _add_chords(
         ),
     )[:chord_count]
 
+    average_size = expected_chord_size(profile)
+    base_size = max(2, math.floor(average_size))
+    fractional_size = average_size - base_size
     for index, item in enumerate(ranked):
-        desired_size = 2
-        if profile.max_chord_size >= 3 and profile.difficulty >= 7:
-            if _stable_unit(
-                profile.seed, item.moment.time_ms, "large-chord"
-            ) < (profile.difficulty - 6) / 10:
-                desired_size = min(
-                    profile.max_chord_size,
-                    3 + (1 if profile.difficulty == 10 and profile.keys == 7 else 0),
-                )
+        desired_size = base_size
+        if (
+            fractional_size > 0
+            and _stable_unit(
+                profile.seed,
+                item.moment.time_ms,
+                "large-chord",
+            )
+            < fractional_size
+        ):
+            desired_size += 1
+        desired_size = min(profile.max_chord_size, desired_size)
         occupied = {item.lane}
         for partner in pack.chord_partners[item.lane]:
             if len(occupied) >= desired_size:
@@ -607,7 +812,8 @@ def _add_long_notes(
     analysis: AnalysisResult,
     profile: ChartProfile,
 ) -> None:
-    if not drafts or profile.ln_ratio <= 0:
+    ln_ratio = effective_ln_ratio(profile)
+    if not drafts or ln_ratio <= 0:
         return
     timing = TimingMap.from_analysis(analysis)
     by_lane: dict[int, list[_DraftNote]] = defaultdict(list)
@@ -640,7 +846,7 @@ def _add_long_notes(
             )
             candidates.append((sustain, draft, available))
 
-    target = min(len(candidates), round(len(drafts) * profile.ln_ratio))
+    target = min(len(candidates), round(len(drafts) * ln_ratio))
     ranked = sorted(
         candidates,
         key=lambda value: (
@@ -838,7 +1044,7 @@ def _adjusted_profile(
     if request.adjustment == Adjustment.SIMPLER:
         updates["difficulty"] = max(1, profile.difficulty - 2)
     elif request.adjustment == Adjustment.HARDER:
-        updates["difficulty"] = min(10, profile.difficulty + 2)
+        updates["difficulty"] = min(20, profile.difficulty + 2)
     elif request.adjustment == Adjustment.CLEANER:
         updates["chaos"] = max(0, profile.chaos - 25)
     elif request.adjustment == Adjustment.CHAOTIC:
@@ -1100,11 +1306,11 @@ def regenerate_chart(
         replacements = _trim_replacements(replacements, target)
     elif request.adjustment == Adjustment.HARDER:
         desired = len(original_editable)
-        if chart.profile.difficulty < 10:
+        if chart.profile.difficulty < 20:
             desired += 1
         if len(replacements) < desired:
             ceiling_profile = temporary_profile.model_copy(
-                update={"difficulty": 10}
+                update={"difficulty": 20}
             )
             ceiling = _generate_single(
                 chart.project_id,

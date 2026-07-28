@@ -6,6 +6,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 import zlib
@@ -156,7 +157,18 @@ def _atomic_write(path: Path, payload: bytes) -> None:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary_name, path)
+            for attempt in range(6):
+                try:
+                    os.replace(temporary_name, path)
+                    break
+                except PermissionError:
+                    # Windows antivirus/indexers can briefly retain a handle to
+                    # either side of an otherwise atomic replace. Keep the
+                    # operation atomic and retry only this transient sharing
+                    # violation; all other filesystem errors still fail fast.
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.01 * (2**attempt))
         finally:
             if temporary_name:
                 try:

@@ -283,11 +283,18 @@ export function ChartWorkspace({
                   <h2>
                     {selectedChart.profile.keys}K ·{" "}
                     {STYLE_LABELS[selectedChart.profile.style].label}
+                    {selectedChart.profile.secondary_style
+                      ? ` + ${
+                          STYLE_LABELS[selectedChart.profile.secondary_style]
+                            .label
+                        }`
+                      : ""}
                   </h2>
                   <p>
                     #{shortId(selectedChart.id)} · Seed{" "}
                     {selectedChart.profile.seed} · Revision{" "}
-                    {selectedChart.revision}
+                    {selectedChart.revision} · Lv.
+                    {selectedChart.profile.difficulty}
                   </p>
                 </div>
                 <div className="chart-title-actions">
@@ -332,15 +339,31 @@ export function ChartWorkspace({
                   <Metric
                     icon={<Zap size={18} />}
                     label="平均 / 峰值 NPS"
-                    value={`${quality.average_nps.toFixed(1)} / ${quality.peak_nps.toFixed(1)}`}
-                    detail={`难度 ${quality.difficulty_score.toFixed(1)}`}
+                    value={`${quality.average_nps.toFixed(
+                      1,
+                    )} / ${quality.peak_nps.toFixed(0)}`}
+                    detail={
+                      quality.target_peak_nps > 0
+                        ? `持续 ${quality.sustained_nps.toFixed(
+                            1,
+                          )} · 目标 ${quality.target_average_nps.toFixed(
+                            1,
+                          )}/${quality.target_peak_nps.toFixed(
+                            1,
+                          )} · 负载 Lv.${quality.difficulty_score.toFixed(1)}`
+                        : `旧版谱面 · 负载 Lv.${quality.difficulty_score.toFixed(
+                            1,
+                          )}，重新生成后显示目标`
+                    }
                     tone="cyan"
                   />
                   <Metric
                     icon={<Shuffle size={18} />}
                     label="混乱度"
                     value={quality.chaos_score.toFixed(1)}
-                    detail={`轨道熵 ${quality.lane_entropy.toFixed(2)}`}
+                    detail={`轨道 ${quality.lane_entropy.toFixed(
+                      2,
+                    )} · 节奏 ${quality.rhythm_entropy.toFixed(2)}`}
                     tone="purple"
                   />
                   <Metric
@@ -349,7 +372,15 @@ export function ChartWorkspace({
                     value={`${quality.max_jack} / ${Math.round(
                       quality.chord_ratio * 100,
                     )}%`}
-                    detail={`最大 ${quality.max_chord_size} 键和弦`}
+                    detail={
+                      quality.target_peak_nps > 0
+                        ? `最大 ${
+                            quality.max_chord_size
+                          } 键 · 快速重叠 ${Math.round(
+                            quality.fast_overlap_ratio * 100,
+                          )}%`
+                        : `最大 ${quality.max_chord_size} 键 · 旧版谱面`
+                    }
                     tone="orange"
                   />
                 </section>
